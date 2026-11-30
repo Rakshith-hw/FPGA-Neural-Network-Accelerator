@@ -1,25 +1,18 @@
 module weight_rom (
-    input clk,
-    input [9:0] addr,                  // 10-bit address wire (covers 0 to 783)
-    output reg signed [7:0] weight_out // 8-bit signed weight data output
+    input wire clk,
+    input wire [9:0] addr,
+    output reg signed [7:0] weight_out
 );
+    // Instruct Vivado to infer Block RAM cleanly
+    (* rom_style = "block" *) reg signed [7:0] rom [0:783];
 
-    // Create a memory array of 784 slots, each 8-bits wide
-    reg signed [7:0] rom_memory [0:783];
-    
-    // Integer index for the initialization loop
-    integer i;
-
-    // This block runs during synthesis to pre-fill the memory cells on the chip
+    // Load actual trained INT8 weights in hex format (replaces placeholder 8'sd1 loop)
     initial begin
-        for (i = 0; i < 784; i = i + 1) begin
-            rom_memory[i] = 8'sd1; // Assign a stable default baseline weight of +1 to every single slot
-        end
+        $readmemh("w1_neuron0.mem", rom);
     end
 
-    // Synchronous read block: fetches the pre-filled weight on each clock edge
+    // Synchronous 1-cycle registered read
     always @(posedge clk) begin
-        weight_out <= rom_memory[addr];
+        weight_out <= rom[addr];
     end
-
 endmodule
