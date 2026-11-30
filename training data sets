@@ -1,0 +1,109 @@
+import torch
+import torch.nn as nn
+import torchvision
+import torchvision.transforms as transforms
+import numpy as np
+
+# 1. Model Definition (784 -> 64 -> 10, matching paper's bias-excluded hardware)
+class BaselineMLP(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.fc1 = nn.Linear(784, 64, bias=False)
+        self.relu = nn.ReLU()
+        self.fc2 = nn.Linear(64, 10, bias=False)
+
+    def forward(self, x):
+        x = x.view(-1, 784)
+        return self.fc2(self.relu(self.fc1(x)))
+
+# 2. Load MNIST Dataset
+transform = transforms.Compose([
+    transforms.ToTensor(),
+    transforms.Normalize((0.1307,), (0.3081,))
+])
+train_set = torchvision.datasets.MNIST(root='./data', train=True, transform=transform, download=True)
+test_set  = torchvision.datasets.MNIST(root='./data', train=False, transform=transform, download=True)
+
+train_loader = torch.utils.data.DataLoader(train_set, batch_size=64, shuffle=True)
+test_loader  = torch.utils.data.DataLoader(test_set, batch_size=1000, shuffle=False)
+
+# 3. Train Baseline FP32 Model
+torch.manual_seed(42)
+model = BaselineMLP()
+criterion = nn.CrossEntropyLoss()
+optimizer = torch.optim.SGD(model.parameters(), lr=0.01, momentum=0.9)
+
+print("Training 784-64-10 MLP on MNIST...")
+for epoch in range(10):
+    model.train()
+    for images, labels in train_loader:
+        optimizer.zero_grad()
+        loss = criterion(model(images), labels)
+        loss.backward()
+        optimizer.step()
+
+# 4. Evaluate FP32 Accuracy
+model.eval()
+correct_fp32 = 0
+with torch.no_grad():
+    for images, labels in test_loader:
+        preds = model(images).argmax(dim=1)
+        correct_fp32 += (preds == labels).sum().item()
+fp32_acc = 100.0 * correct_fp32 / len(test_set)
+
+# 5. Symmetric INT8 Quantization & Evaluation
+w1_fp32 = model.fc1.weight.data.numpy()
+w2_fp32 = model.fc2.weight.data.numpy()
+
+s1 = np.max(np.abs(w1_fp32)) / 127.0
+s2 = np.max(np.abs(w2_fp32)) / 127.0
+
+w1_int8 = np.clip(np.round(w1_fp32 / s1), -128, 127).astype(np.int8)
+w2_int8 = np.clip(np.round(w2_fp32 / s2), -128, 127).astype(np.int8)
+
+correct_int8 = 0
+with torch.no_grad():
+    for images, labels in test_loader:
+        x = images.view(-1, 784).numpy()
+        sx = np.max(np.abs(x), axis=1, keepdims=True) / 127.0
+        x_int8 = np.clip(np.round(x / sx), -128, 127).astype(np.int8)
+
+        h_int = np.maximum(0, x_int8.astype(np.int32) @ w1_int8.astype(np.int32).T)
+        sh = np.max(h_int, axis=1, keepdims=True) / 127.0
+        sh[sh == 0] = 1.0
+        h_int8 = np.clip(np.round(h_int / sh), -128, 127).astype(np.int8)
+
+        out_int = h_int8.astype(np.int32) @ w2_int8.astype(np.int32).T
+        preds = np.argmax(out_int, axis=1)
+        correct_int8 += np.sum(preds == labels.numpy())
+
+int8_acc = 100.0 * correct_int8 / len(test_set)
+
+print("\n================ RESULTS FOR PAPER ================")
+print(f"Scale Factor S1 (Layer 1): {s1:.6f}")
+print(f"FP32 Baseline Test Accuracy: {fp32_acc:.2f}%")
+print(f"INT8 Quantized Test Accuracy: {int8_acc:.2f}%")
+print(f"Accuracy Drop: {fp32_acc - int8_acc:.2f}%")
+print("===================================================\n")
+
+# 6. Export Neuron 0 Weights (Hex) for Vivado ROM
+neuron0_hex = [f"{(int(w) & 0xFF):02x}" for w in w1_int8[0]]
+with open("w1_neuron0.mem", "w") as f:
+    f.write("\n".join(neuron0_hex))
+
+# 7. Export Test Image 0 Pixels (Hex) & Expected Neuron 0 Output for Hardware Verification
+sample_img, sample_label = test_set[0]
+x0 = sample_img.view(784).numpy()
+sx0 = np.max(np.abs(x0)) / 127.0
+x0_int8 = np.clip(np.round(x0 / sx0), -128, 127).astype(np.int8)
+
+pixel0_hex = [f"{(int(p) & 0xFF):02x}" for p in x0_int8]
+with open("test_digit0.mem", "w") as f:
+    f.write("\n".join(pixel0_hex))
+
+expected_acc = int(np.sum(x0_int8.astype(np.int32) * w1_int8[0].astype(np.int32)))
+expected_relu = max(0, expected_acc)
+print(f"Test Image 0 Label: {sample_label}")
+print(f"Expected Signed Accumulator Sum: {expected_acc}")
+print(f"Expected Hardware neuron_out (after ReLU): {expected_relu}")
+print("Saved 'w1_neuron0.mem' and 'test_digit0.mem' successfully!")
